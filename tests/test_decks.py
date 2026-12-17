@@ -85,7 +85,10 @@ def client():
         conn.execute("TRUNCATE users, decks, cards RESTART IDENTITY CASCADE")
     app = Decksmith(DeckStore(db)).app
     app.testing = True
-    yield app.test_client()
+    client = app.test_client()
+    res = client.post("/api/auth/register", json={"email": "alice@example.com", "password": "correct horse"})
+    assert res.status_code == 201, res.json
+    yield client
     db.close()
 
 
@@ -170,3 +173,21 @@ def test_bad_requests(client):
     assert client.put(f"/api/decks/{deck['id']}/cards/{BOLT}", json={"quantity": 0}).status_code == 400
     assert client.put(f"/api/decks/{deck['id']}/cards", json={"cards": "x"}).status_code == 400
     assert client.get("/api/decks/999/cards").status_code == 404
+
+
+@needs_db
+def test_decks_need_login_and_are_per_user(client):
+    deck = new_deck(client)
+    commander = new_deck(client, title="EDH", format="commander")
+    assert [d["id"] for d in client.get("/api/decks?format=pauper").json] == [deck["id"]]
+    assert [d["id"] for d in client.get("/api/decks?format=commander").json] == [commander["id"]]
+    assert client.get("/api/decks?format=modern").status_code == 400
+
+    client.post("/api/auth/logout")
+    assert client.get("/api/decks").status_code == 401
+    assert client.post("/api/decks", json={"title": "x", "format": "pauper"}).status_code == 401
+
+    client.post("/api/auth/register", json={"email": "bob@example.com", "password": "hunter2hunter2"})
+    assert client.get("/api/decks").json == []
+    assert client.get(f"/api/decks/{deck['id']}").status_code == 404
+    assert client.delete(f"/api/decks/{deck['id']}").status_code == 404

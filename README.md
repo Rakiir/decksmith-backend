@@ -1,24 +1,129 @@
 # Decksmith Backend
 
-Flask API that wraps the [Scryfall API](https://scryfall.com/docs/api) for the Decksmith frontend.
+Flask API for the Decksmith deck builder. Card data comes from [Scryfall](https://scryfall.com/docs/api);
+users and decks are stored in the Postgres database from [decksmith-db](https://github.com/Rakiir/decksmith-db).
 
-## Running
+This repo also holds the scripts that build and run the **whole app** (Postgres, backend and
+[frontend](https://github.com/Rakiir/decksmith-frontend)) in Docker.
+
+## Running the whole app in Docker
+
+Check out the three repos side by side:
 
 ```bash
-uv run decksmith-backend --env dev    # Flask dev server with reload
-uv run decksmith-backend --env prod   # waitress
-uv run pytest                         # offline tests (Scryfall is stubbed)
+git clone https://github.com/Rakiir/decksmith-backend.git
+git clone https://github.com/Rakiir/decksmith-frontend.git
+git clone https://github.com/Rakiir/decksmith-db.git
+cd decksmith-backend
 ```
 
-The Docker image starts the prod server on port 8080.
+```bash
+./build.sh            # build dev and prod images (./build.sh dev or ./build.sh prod for one)
+./run.sh dev          # hot reload: http://localhost:5173 (API :8080, Postgres :5432, localhost only)
+./run.sh prod         # production build: http://localhost:8080, runs in the background
+./run.sh prod --stop  # stop (data is kept); --logs to follow logs; --build to rebuild first
+./run.sh dev --reset-db   # delete that mode's database (asks first)
+```
 
-| Env var | Default | Purpose |
+- **dev** runs the Flask dev server and Vite with your `src/` folders mounted, so edits reload live.
+- **prod** runs waitress behind nginx; nginx serves the built frontend and proxies `/api`, so the
+  login cookie is first-party. The first `./run.sh prod` writes a random `DECKSMITH_SECRET_KEY` and
+  `POSTGRES_PASSWORD` to `.env` (git-ignored). Keep that file.
+- Dev and prod use separate databases (`decksmith-dev_pgdata` and `decksmith-prod_pgdata`). The schema
+  scripts in decksmith-db run only when a database volume is first created; see that repo for applying
+  newer scripts to an existing database.
+- Settings live in `.env`; see [`.env.example`](.env.example). Set `DECKSMITH_FRONTEND_DIR` /
+  `DECKSMITH_DB_DIR` if the other repos are somewhere else.
+
+## Login
+
+Users sign up and log in with email and password, or with Google. The session is a signed,
+HttpOnly, SameSite=Lax cookie (`decksmith_session`, 30 days). Passwords are hashed with scrypt
+(werkzeug).
+
+| Method | Path | Body | Returns |
+| --- | --- | --- | --- |
+| `GET` | `/api/auth/config` | | `{google_client_id}`, `null` when Google sign-in is off |
+| `POST` | `/api/auth/register` | `{email, password, name?}` | `201` and the user; logs in. `409` if the email is taken. Password: 8+ characters. |
+| `POST` | `/api/auth/login` | `{email, password}` | The user, or `401` |
+| `POST` | `/api/auth/google` | `{credential}` (Google ID token) | The user, created on first sign-in, or `401` |
+| `GET` | `/api/auth/me` | | The logged-in user, or `401` |
+| `POST` | `/api/auth/logout` | | `204` |
+
+A user is `{id, name, username, email, has_password, has_google, created_at}`. Emails are
+case-insensitive. Google sign-in links to an existing email/password account only when Google reports
+the email as verified.
+
+### Setting up Google sign-in
+
+1. In [Google Cloud Console](https://console.cloud.google.com/apis/credentials), create (or pick) a
+   project, set up the OAuth consent screen, then **Create credentials > OAuth client ID >
+   Web application**.
+2. Under **Authorized JavaScript origins** add every address you open the app at, e.g.
+   `http://localhost:5173` (dev) and `http://localhost:8080` (prod), plus your real domain later.
+   No redirect URI is needed.
+3. Put the client ID in `.env` as `GOOGLE_CLIENT_ID=...apps.googleusercontent.com` and restart
+   (`./run.sh prod --stop && ./run.sh prod`). The client ID is public; no client secret is used.
+
+Without `GOOGLE_CLIENT_ID` the Google button is hidden and `/api/auth/google` returns `404`.
+
+## Running the backend alone
+
+```bash
+# Postgres from the decksmith-db repo: docker compose up -d
+./scripts/run.sh --env dev     # or: uv run decksmith-backend --env dev
+```
+
+| Variable | Default | Purpose |
 | --- | --- | --- |
+| `DATABASE_URL` | `postgresql://admin:admin123@localhost:5432/mydb` | Postgres connection |
+| `DATABASE_POOL_SIZE` | `4` | Max pooled connections |
+| `DECKSMITH_SECRET_KEY` | random per start in dev | Signs login cookies. **Required** with `--env prod`. |
+| `GOOGLE_CLIENT_ID` | *(empty)* | Turns on Google sign-in |
+| `DECKSMITH_SECURE_COOKIES` | `false` | Set `true` when served over HTTPS |
+| `DECKSMITH_SESSION_DAYS` | `30` | How long a login lasts |
 | `DECKSMITH_HOST` | `0.0.0.0` | Bind address |
 | `DECKSMITH_PORT` | `8080` | Port |
 | `DECKSMITH_CORS_ORIGINS` | `*` | Comma-separated origins allowed to call `/api/*` |
 
-## Endpoints
+The database needs decksmith-db's scripts up to `05-users-auth.sql`.
+
+## Tests
+
+```bash
+uv run pytest                                    # offline tests only
+TEST_DATABASE_URL=postgresql://admin:admin123@localhost:5432/decksmith_test uv run pytest
+```
+
+The database tests empty the `users`, `decks` and `cards` tables, so point `TEST_DATABASE_URL` at a
+throwaway database that has the decksmith-db schema loaded.
+
+## Deck API
+
+Every deck route needs a logged-in user (401 otherwise) and only sees that user's decks. Errors come back
+as `{"error": <code>, "details": <message>}` with status 400 (bad input), 401 (not logged in), 404 (no such
+deck or card) or 503 (database unreachable).
+
+| Method   | Path                                      | Body                                                   | Returns |
+|----------|-------------------------------------------|--------------------------------------------------------|---------|
+| `GET`    | `/api/decks?format=pauper`                |                                                        | Deck summaries with `card_count` (commander + main). `format` is optional. |
+| `POST`   | `/api/decks`                              | `{title, format, description?, primer?, cards?}`       | `201` and the deck with `cards` |
+| `GET`    | `/api/decks/<id>`                         |                                                        | Deck with `cards` |
+| `PATCH`  | `/api/decks/<id>`                         | Any of `title, description, primer, format`            | Deck with `cards` |
+| `DELETE` | `/api/decks/<id>`                         |                                                        | `204` |
+| `GET`    | `/api/decks/<id>/cards`                   |                                                        | Card list |
+| `PUT`    | `/api/decks/<id>/cards`                   | `{cards: [...]}` or `[...]`, replaces the whole list    | Deck with `cards` |
+| `PUT`    | `/api/decks/<id>/cards/<scryfall_id>`     | `{quantity?, board?}`, sets that card's quantity in that board | The card |
+| `DELETE` | `/api/decks/<id>/cards/<scryfall_id>`     | Optional `?board=sideboard`; without it, removes the card from every board | `204` |
+
+- `format`: `commander` or `pauper`.
+- A card is `{scryfall_id, quantity, board}`. `quantity` defaults to 1 and must be at least 1;
+  `board` defaults to `main` and is one of `commander`, `main`, `sideboard`, `considering`.
+- The same card can be in several boards at once. The `commander` board is only allowed in
+  commander decks. Repeats of a card and board in one request are added together.
+
+## Card endpoints
+
 
 | Route | Returns |
 | --- | --- |
