@@ -1,9 +1,12 @@
 import os
 
+import psycopg
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from waitress import serve
 
+from .db import Database
+from .decks import DeckNotFound, DeckStore, ValidationError
 from .scryfall import (
     CardNotFound,
     InvalidSearch,
@@ -27,7 +30,8 @@ def error(status: int, code: str, details: str):
 
 class Decksmith:
 
-    def __init__(self):
+    def __init__(self, store: DeckStore | None = None):
+        self.store = store or DeckStore(Database())
         self.app = Flask(__name__)
         origins = "*" if CORS_ORIGINS.strip() == "*" else [o.strip() for o in CORS_ORIGINS.split(",") if o.strip()]
         CORS(self.app, resources={r"/api/*": {"origins": origins}})
@@ -84,6 +88,66 @@ class Decksmith:
             query = request.args.get("q", "")
             suggestions = autocomplete(query)
             return jsonify(suggestions)
+
+        self.register_deck_routes()
+
+    def register_deck_routes(self):
+        store = self.store
+
+        def body():
+            return request.get_json(silent=True)
+
+        @self.app.errorhandler(DeckNotFound)
+        def not_found(e):
+            return jsonify(error=str(e)), 404
+
+        @self.app.errorhandler(ValidationError)
+        def bad_request(e):
+            return jsonify(error=str(e)), 400
+
+        @self.app.errorhandler(psycopg.OperationalError)
+        @self.app.errorhandler(psycopg.errors.UndefinedTable)
+        def database_unavailable(e):
+            print(f"Database error: {e}")
+            return jsonify(error="database unavailable"), 503
+
+        @self.app.get("/api/decks")
+        def list_decks():
+            return jsonify(store.list_decks())
+
+        @self.app.post("/api/decks")
+        def create_deck():
+            return jsonify(store.create_deck(body())), 201
+
+        @self.app.get("/api/decks/<int:deck_id>")
+        def get_deck(deck_id):
+            return jsonify(store.get_deck(deck_id))
+
+        @self.app.patch("/api/decks/<int:deck_id>")
+        def update_deck(deck_id):
+            return jsonify(store.update_deck(deck_id, body()))
+
+        @self.app.delete("/api/decks/<int:deck_id>")
+        def delete_deck(deck_id):
+            store.delete_deck(deck_id)
+            return "", 204
+
+        @self.app.get("/api/decks/<int:deck_id>/cards")
+        def list_cards(deck_id):
+            return jsonify(store.list_cards(deck_id))
+
+        @self.app.put("/api/decks/<int:deck_id>/cards")
+        def replace_cards(deck_id):
+            return jsonify(store.replace_cards(deck_id, body()))
+
+        @self.app.put("/api/decks/<int:deck_id>/cards/<scryfall_id>")
+        def set_card(deck_id, scryfall_id):
+            return jsonify(store.set_card(deck_id, scryfall_id, body()))
+
+        @self.app.delete("/api/decks/<int:deck_id>/cards/<scryfall_id>")
+        def remove_card(deck_id, scryfall_id):
+            store.remove_card(deck_id, scryfall_id, request.args.get("board"))
+            return "", 204
 
     def run_dev(self):
         print(f"Starting Decksmith Backend in Dev Mode on {HOST}:{PORT}!")
