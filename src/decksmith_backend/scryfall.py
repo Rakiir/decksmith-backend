@@ -177,3 +177,15 @@ def card_autocompleter():
 
         except (KeyboardInterrupt, EOFError):
             break
+
+def get_card_names_by_ids(scryfall_ids: list[str]) -> dict[str, str]:
+    """Map Scryfall card ids to card names, 75 ids per request (Scryfall's limit)."""
+    names: dict[str, str] = {}
+    unique_ids = list(dict.fromkeys(scryfall_ids))
+    for start in range(0, len(unique_ids), 75):
+        chunk = unique_ids[start:start + 75]
+        result = scrython.cards.Collection(data={"identifiers": [{"id": i} for i in chunk]})
+        for card in result.data:
+            data = card if isinstance(card, dict) else card.to_dict()
+            names[data["id"]] = data["name"]
+    return names
