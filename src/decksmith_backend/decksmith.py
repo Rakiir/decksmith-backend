@@ -109,13 +109,13 @@ class Decksmith:
 
         @self.app.errorhandler(ValidationError)
         def bad_request(e):
-            return error(400, "invalid_input", str(e))
+            return error(400, "invalid_request", str(e))
 
         @self.app.errorhandler(psycopg.OperationalError)
         @self.app.errorhandler(psycopg.errors.UndefinedTable)
         def database_unavailable(e):
             print(f"Database error: {e}")
-            return error(503, "database_unavailable", "The database is unavailable.")
+            return error(503, "database_unavailable", "could not reach the deck database")
 
         @self.app.get("/api/decks")
         @login_required
