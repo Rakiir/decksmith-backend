@@ -1,30 +1,68 @@
 # Decksmith Backend
 
-Flask API for the Decksmith deck builder. Card data comes from Scryfall; decks are stored in the
-Postgres database from [decksmith-db](https://github.com/Rakiir/decksmith-db).
+Flask API for the Decksmith frontend. Card data comes from the [Scryfall API](https://scryfall.com/docs/api);
+decks are stored in the Postgres database from [decksmith-db](https://github.com/Rakiir/decksmith-db).
 
 ## Running
 
 ```bash
-# Start Postgres from the decksmith-db repo first: docker compose up -d
-./scripts/run.sh --env dev
+uv run decksmith-backend --env dev    # Flask dev server with reload
+uv run decksmith-backend --env prod   # waitress
+uv run pytest                         # offline tests (Scryfall is stubbed, deck API tests skipped)
+TEST_DATABASE_URL=postgresql://... uv run pytest   # also run the deck API tests
 ```
 
-### Configuration
+The Docker image starts the prod server on port 8080.
 
-| Variable                 | Default                                            | Purpose |
-|--------------------------|----------------------------------------------------|---------|
-| `DATABASE_URL`           | `postgresql://admin:admin123@localhost:5432/mydb`  | Postgres connection (matches decksmith-db's docker compose) |
-| `DATABASE_POOL_SIZE`     | `4`                                                | Max pooled connections |
-| `DECKSMITH_DEFAULT_USER` | `default`                                          | Username that owns every deck until accounts exist. Created on first use. |
+| Env var | Default | Purpose |
+| --- | --- | --- |
+| `DECKSMITH_HOST` | `0.0.0.0` | Bind address |
+| `DECKSMITH_PORT` | `8080` | Port |
+| `DECKSMITH_CORS_ORIGINS` | `*` | Comma-separated origins allowed to call `/api/*` |
+| `DATABASE_URL` | `postgresql://admin:admin123@localhost:5432/mydb` | Postgres connection (matches decksmith-db's docker compose) |
+| `DATABASE_POOL_SIZE` | `4` | Max pooled database connections |
+| `SCRYFALL_API_URL` | `https://api.scryfall.com` | Scryfall API used by deck auto-tagging |
+| `DECKSMITH_DEFAULT_USER` | `default` | Username that owns every deck until accounts exist. Created on first use. |
 
-The deck endpoints need decksmith-db's `04-cards-board-key-commander-quantity.sql` and
-`06-deck-tags.sql` migrations.
+The deck endpoints need Postgres with decksmith-db's schema, including `04-cards-board-key-commander-quantity.sql`
+and `06-deck-tags.sql`.
+The card endpoints work without a database.
+
+## Endpoints
+
+| Route | Returns |
+| --- | --- |
+| `GET /api/card/fuzzy/<name>` | One card, fuzzy name match |
+| `GET /api/card/exact/<name>` | One card, exact name match |
+| `GET /api/card/code/<set>/<number>` | One card by set code and collector number |
+| `GET /api/search?q=<query>&page=1` | `{total_cards, has_more, page, data: [card], warnings}`. Supports Scryfall [search syntax](https://scryfall.com/docs/syntax) and the `unique`, `order`, `dir`, `include_extras`, `include_multilingual`, `include_variations` options. No matches returns an empty `data` list. |
+| `GET /api/search/autocomplete?q=<text>` | List of card names |
+| `GET /api/health` | `{"status": "ok"}` |
+
+A card is returned as:
+
+```json
+{
+  "scryfall_id": "...", "oracle_id": "...", "name": "Lightning Bolt",
+  "set": "m11", "set_name": "Magic 2011", "collector_number": "149", "rarity": "common",
+  "layout": "normal", "mana_cost": "{R}", "cmc": 1.0, "type_line": "Instant",
+  "oracle_text": "...", "colors": ["R"], "color_identity": ["R"], "keywords": [],
+  "power": null, "toughness": null, "loyalty": null, "defense": null,
+  "legalities": {"commander": "legal", "...": "..."}, "prices": {"usd": "1.00", "...": "..."},
+  "image_uris": {"small": "...", "normal": "...", "large": "...", "art_crop": "..."},
+  "card_faces": [], "scryfall_uri": "..."
+}
+```
+
+For double-faced cards, `image_uris` holds the front face's images and each entry in `card_faces` has its own.
+
+Errors are JSON `{"error": <code>, "details": <message>}`: `404 not_found`, `400 invalid_query`, or `502 scryfall_unavailable`.
 
 ## Deck API
 
-All decks belong to the single default user for now. Errors come back as `{"error": "..."}`
-with status 400 (bad input), 404 (no such deck, card or tag) or 503 (database unreachable).
+All decks belong to the single default user for now. Errors use the same JSON shape:
+`400 invalid_request`, `404 not_found` (no such deck, card or tag), `502 scryfall_unavailable`
+(auto-tag only), or `503 database_unavailable`.
 
 | Method   | Path                                      | Body                                                   | Returns |
 |----------|-------------------------------------------|--------------------------------------------------------|---------|
@@ -44,10 +82,10 @@ with status 400 (bad input), 404 (no such deck, card or tag) or 503 (database un
 | `POST`   | `/api/decks/<id>/cards/<scryfall_id>/tags` | `{name}`, tags the card, creating the tag if the deck has none by that name | Deck with `cards` and `tags` |
 | `PUT`    | `/api/decks/<id>/cards/<scryfall_id>/tags/<tag_id>` |                                              | Deck with `cards` and `tags` |
 | `DELETE` | `/api/decks/<id>/cards/<scryfall_id>/tags/<tag_id>` |                                              | Deck with `cards` and `tags` |
-| `POST`   | `/api/decks/<id>/autotag`                 | Optional `{scryfall_ids: [...]}`; without it, the whole deck | `{deck, added: {tag: cards newly tagged}}`, or `502` if Scryfall fails |
+| `POST`   | `/api/decks/<id>/autotag`                 | Optional `{scryfall_ids: [...]}`; without it, the whole deck | `{deck, added: {tag: cards newly tagged}}` |
 
 - `format`: `commander` or `pauper`.
-- A card is `{scryfall_id, quantity, board}`. `quantity` defaults to 1 and must be at least 1;
+- A deck card is `{scryfall_id, quantity, board}`. `quantity` defaults to 1 and must be at least 1;
   `board` defaults to `main` and is one of `commander`, `main`, `sideboard`, `considering`.
 - The same card can be in several boards at once. The `commander` board is only allowed in
   commander decks. Repeats of a card and board in one request are added together.
@@ -62,12 +100,6 @@ with status 400 (bad input), 404 (no such deck, card or tag) or 503 (database un
   only adds tags, reusing a deck tag of the same name in any case. It makes one
   `/cards/collection` call per 75 cards and one search per tag per 20 distinct cards.
 
-## Tests
-
-```bash
-uv run pytest                                    # validation tests only
-TEST_DATABASE_URL=postgresql://admin:admin123@localhost:5432/decksmith_test uv run pytest
-```
-
-The API tests empty the `users`, `decks`, `cards`, `deck_tags` and `card_tags` tables, so point `TEST_DATABASE_URL` at a
-throwaway database that has the decksmith-db schema loaded.
+- The deck API tests empty the `users`, `decks`, `cards`, `deck_tags` and `card_tags`
+  tables, so point `TEST_DATABASE_URL`
+  at a throwaway database with the decksmith-db schema loaded.

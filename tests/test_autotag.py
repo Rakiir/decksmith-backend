@@ -97,4 +97,5 @@ def test_autotag_reports_scryfall_failure(client, monkeypatch):
     deck = new_deck(client, cards=[{"scryfall_id": BOLT}])
     res = client.post(f"/api/decks/{deck['id']}/autotag")
     assert res.status_code == 502
-    assert "Scryfall" in res.json["error"]
+    assert res.json["error"] == "scryfall_unavailable"
+    assert "Scryfall" in res.json["details"]
