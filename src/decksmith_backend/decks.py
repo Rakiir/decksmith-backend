@@ -1,0 +1,345 @@
+"""Deck and deck card storage backed by the Postgres schema in Rakiir/decksmith-db."""
+
+import os
+import uuid
+from datetime import datetime
+
+from .db import Database
+
+DECK_FORMATS = ("commander", "pauper")
+CARD_BOARDS = ("commander", "main", "sideboard", "considering")
+DECK_TEXT_FIELDS = ("title", "description", "primer")
+
+DEFAULT_USER = {
+    "username": os.environ.get("DECKSMITH_DEFAULT_USER", "default"),
+    "name": "Default User",
+    "email": "default@decksmith.local",
+    # Not a valid hash, so nobody can log in as this user once auth exists.
+    "password_hash": "!",
+}
+
+
+class DeckNotFound(Exception):
+    pass
+
+
+class ValidationError(Exception):
+    pass
+
+
+# --- validation ------------------------------------------------------------
+
+
+def _text(value, field, required=False):
+    if value is None:
+        if required:
+            raise ValidationError(f"'{field}' is required")
+        return None
+    if not isinstance(value, str):
+        raise ValidationError(f"'{field}' must be a string")
+    if required and not value.strip():
+        raise ValidationError(f"'{field}' must not be empty")
+    return value
+
+
+def _format(value):
+    if value not in DECK_FORMATS:
+        raise ValidationError(f"'format' must be one of {', '.join(DECK_FORMATS)}")
+    return value
+
+
+def _board(value):
+    if value is None:
+        return "main"
+    if value not in CARD_BOARDS:
+        raise ValidationError(f"'board' must be one of {', '.join(CARD_BOARDS)}")
+    return value
+
+
+def _quantity(value):
+    if value is None:
+        return 1
+    # bool is a subclass of int, so rule it out explicitly.
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValidationError("'quantity' must be a whole number of at least 1")
+    return value
+
+
+def _scryfall_id(value):
+    try:
+        return uuid.UUID(str(value))
+    except (ValueError, TypeError):
+        raise ValidationError(f"'scryfall_id' must be a UUID, got {value!r}")
+
+
+def parse_card(data) -> dict:
+    if not isinstance(data, dict):
+        raise ValidationError("each card must be an object")
+    return {
+        "scryfall_id": _scryfall_id(data.get("scryfall_id")),
+        "quantity": _quantity(data.get("quantity")),
+        "board": _board(data.get("board")),
+    }
+
+
+def parse_cards(data) -> list[dict]:
+    """Parse a card list, merging repeats of the same card and board by adding quantities."""
+    if not isinstance(data, list):
+        raise ValidationError("'cards' must be a list")
+    merged: dict[tuple, dict] = {}
+    for item in data:
+        card = parse_card(item)
+        key = (card["scryfall_id"], card["board"])
+        if key in merged:
+            merged[key]["quantity"] += card["quantity"]
+        else:
+            merged[key] = card
+    return list(merged.values())
+
+
+def parse_new_deck(data) -> dict:
+    if not isinstance(data, dict):
+        raise ValidationError("request body must be a JSON object")
+    deck = {
+        "title": _text(data.get("title"), "title", required=True),
+        "description": _text(data.get("description"), "description"),
+        "primer": _text(data.get("primer"), "primer"),
+        "format": _format(data.get("format")),
+    }
+    cards = parse_cards(data.get("cards", []))
+    _check_boards_fit_format(deck["format"], cards)
+    return {"deck": deck, "cards": cards}
+
+
+def parse_deck_update(data) -> dict:
+    if not isinstance(data, dict):
+        raise ValidationError("request body must be a JSON object")
+    changes = {}
+    for field in DECK_TEXT_FIELDS:
+        if field in data:
+            changes[field] = _text(data[field], field, required=(field == "title"))
+    if "format" in data:
+        changes["format"] = _format(data["format"])
+    unknown = set(data) - set(DECK_TEXT_FIELDS) - {"format"}
+    if unknown:
+        raise ValidationError(f"unknown field(s): {', '.join(sorted(unknown))}")
+    return changes
+
+
+def _check_boards_fit_format(deck_format, cards):
+    if deck_format != "commander" and any(c["board"] == "commander" for c in cards):
+        raise ValidationError("only commander decks can have cards in the 'commander' board")
+
+
+# --- serialisation ---------------------------------------------------------
+
+
+def _json_value(value):
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    return value
+
+
+def _row(row: dict) -> dict:
+    return {k: _json_value(v) for k, v in row.items()}
+
+
+# --- store -----------------------------------------------------------------
+
+DECK_COLUMNS = "d.id, d.title, d.description, d.primer, d.format::text AS format, d.created_at, d.updated_at"
+CARD_COLUMNS = "scryfall_id, quantity, board::text AS board"
+BOARD_ORDER = "array_position(ARRAY['commander','main','sideboard','considering']::card_board[], board)"
+
+
+class DeckStore:
+    def __init__(self, db: Database):
+        self.db = db
+        self._user_id: int | None = None
+
+    # Users ------------------------------------------------------------------
+
+    def default_user_id(self) -> int:
+        """Return the id of the single default user, creating the row if needed."""
+        if self._user_id is None:
+            with self.db.connection() as conn:
+                row = conn.execute(
+                    """
+                    INSERT INTO users (name, username, email, password_hash)
+                    VALUES (%(name)s, %(username)s, %(email)s, %(password_hash)s)
+                    ON CONFLICT (username) DO UPDATE SET username = EXCLUDED.username
+                    RETURNING id
+                    """,
+                    DEFAULT_USER,
+                ).fetchone()
+            self._user_id = row["id"]
+        return self._user_id
+
+    # Decks ------------------------------------------------------------------
+
+    def list_decks(self) -> list[dict]:
+        user_id = self.default_user_id()
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {DECK_COLUMNS},
+                       COALESCE(SUM(c.quantity) FILTER (WHERE c.board IN ('commander', 'main')), 0)::int
+                           AS card_count
+                FROM decks d
+                LEFT JOIN cards c ON c.deck_id = d.id
+                WHERE d.user_id = %s
+                GROUP BY d.id
+                ORDER BY d.updated_at DESC, d.id DESC
+                """,
+                (user_id,),
+            ).fetchall()
+        return [_row(r) for r in rows]
+
+    def get_deck(self, deck_id: int) -> dict:
+        user_id = self.default_user_id()
+        with self.db.connection() as conn:
+            deck = self._fetch_deck(conn, user_id, deck_id)
+            deck["cards"] = self._fetch_cards(conn, deck_id)
+        return deck
+
+    def create_deck(self, data) -> dict:
+        parsed = parse_new_deck(data)
+        user_id = self.default_user_id()
+        with self.db.connection() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO decks (user_id, title, description, primer, format)
+                VALUES (%(user_id)s, %(title)s, %(description)s, %(primer)s, %(format)s)
+                RETURNING id
+                """,
+                {"user_id": user_id, **parsed["deck"]},
+            ).fetchone()
+            self._insert_cards(conn, row["id"], parsed["cards"])
+        return self.get_deck(row["id"])
+
+    def update_deck(self, deck_id: int, data) -> dict:
+        changes = parse_deck_update(data)
+        user_id = self.default_user_id()
+        with self.db.connection() as conn:
+            current = self._fetch_deck(conn, user_id, deck_id, lock=True)
+            if changes:
+                new_format = changes.get("format", current["format"])
+                if new_format != "commander":
+                    has_commander = conn.execute(
+                        "SELECT 1 FROM cards WHERE deck_id = %s AND board = 'commander' LIMIT 1",
+                        (deck_id,),
+                    ).fetchone()
+                    if has_commander:
+                        raise ValidationError(
+                            "move or remove the cards in the 'commander' board before changing the format"
+                        )
+                assignments = ", ".join(f"{field} = %({field})s" for field in changes)
+                conn.execute(
+                    f"UPDATE decks SET {assignments} WHERE id = %(id)s",
+                    {**changes, "id": deck_id},
+                )
+        return self.get_deck(deck_id)
+
+    def delete_deck(self, deck_id: int) -> None:
+        user_id = self.default_user_id()
+        with self.db.connection() as conn:
+            deleted = conn.execute(
+                "DELETE FROM decks WHERE id = %s AND user_id = %s RETURNING id",
+                (deck_id, user_id),
+            ).fetchone()
+        if not deleted:
+            raise DeckNotFound(deck_id)
+
+    # Cards ------------------------------------------------------------------
+
+    def list_cards(self, deck_id: int) -> list[dict]:
+        user_id = self.default_user_id()
+        with self.db.connection() as conn:
+            self._fetch_deck(conn, user_id, deck_id)
+            return self._fetch_cards(conn, deck_id)
+
+    def replace_cards(self, deck_id: int, data) -> dict:
+        """Replace the whole card list of a deck, e.g. when the deck editor saves."""
+        cards = parse_cards(data.get("cards") if isinstance(data, dict) else data)
+        user_id = self.default_user_id()
+        with self.db.connection() as conn:
+            deck = self._fetch_deck(conn, user_id, deck_id, lock=True)
+            _check_boards_fit_format(deck["format"], cards)
+            conn.execute("DELETE FROM cards WHERE deck_id = %s", (deck_id,))
+            self._insert_cards(conn, deck_id, cards)
+            self._touch(conn, deck_id)
+        return self.get_deck(deck_id)
+
+    def set_card(self, deck_id: int, scryfall_id, data) -> dict:
+        """Set the quantity of one card in one board, adding the card if it is not there yet."""
+        if not isinstance(data, dict):
+            raise ValidationError("request body must be a JSON object")
+        card = parse_card({**data, "scryfall_id": scryfall_id})
+        user_id = self.default_user_id()
+        with self.db.connection() as conn:
+            deck = self._fetch_deck(conn, user_id, deck_id, lock=True)
+            _check_boards_fit_format(deck["format"], [card])
+            row = conn.execute(
+                f"""
+                INSERT INTO cards (deck_id, scryfall_id, quantity, board)
+                VALUES (%(deck_id)s, %(scryfall_id)s, %(quantity)s, %(board)s)
+                ON CONFLICT (deck_id, scryfall_id, board) DO UPDATE SET quantity = EXCLUDED.quantity
+                RETURNING {CARD_COLUMNS}
+                """,
+                {"deck_id": deck_id, **card},
+            ).fetchone()
+            self._touch(conn, deck_id)
+        return _row(row)
+
+    def remove_card(self, deck_id: int, scryfall_id, board=None) -> None:
+        """Remove a card from one board, or from every board when board is None."""
+        sid = _scryfall_id(scryfall_id)
+        user_id = self.default_user_id()
+        with self.db.connection() as conn:
+            self._fetch_deck(conn, user_id, deck_id, lock=True)
+            if board is None:
+                cur = conn.execute(
+                    "DELETE FROM cards WHERE deck_id = %s AND scryfall_id = %s", (deck_id, sid)
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM cards WHERE deck_id = %s AND scryfall_id = %s AND board = %s",
+                    (deck_id, sid, _board(board)),
+                )
+            if cur.rowcount == 0:
+                raise DeckNotFound(f"card {sid} is not in deck {deck_id}")
+            self._touch(conn, deck_id)
+
+    # Helpers ----------------------------------------------------------------
+
+    def _fetch_deck(self, conn, user_id, deck_id, lock=False) -> dict:
+        row = conn.execute(
+            f"SELECT {DECK_COLUMNS} FROM decks d WHERE d.id = %s AND d.user_id = %s"
+            + (" FOR UPDATE" if lock else ""),
+            (deck_id, user_id),
+        ).fetchone()
+        if not row:
+            raise DeckNotFound(f"deck {deck_id} not found")
+        return _row(row)
+
+    def _fetch_cards(self, conn, deck_id) -> list[dict]:
+        rows = conn.execute(
+            f"SELECT {CARD_COLUMNS} FROM cards WHERE deck_id = %s ORDER BY {BOARD_ORDER}, scryfall_id",
+            (deck_id,),
+        ).fetchall()
+        return [_row(r) for r in rows]
+
+    def _insert_cards(self, conn, deck_id, cards) -> None:
+        if not cards:
+            return
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO cards (deck_id, scryfall_id, quantity, board) "
+                "VALUES (%(deck_id)s, %(scryfall_id)s, %(quantity)s, %(board)s)",
+                [{"deck_id": deck_id, **c} for c in cards],
+            )
+
+    def _touch(self, conn, deck_id) -> None:
+        # The decks trigger sets updated_at, so any UPDATE marks the deck as changed.
+        conn.execute("UPDATE decks SET updated_at = NOW() WHERE id = %s", (deck_id,))
