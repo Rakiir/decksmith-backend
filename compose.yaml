@@ -1,0 +1,53 @@
+# Whole Decksmith app: Postgres + backend + frontend. Use ./run.sh rather than calling this directly.
+# The frontend and db repos are expected next to this one (override with DECKSMITH_FRONTEND_DIR
+# and DECKSMITH_DB_DIR in .env). This file is the prod setup; compose.dev.yaml layers dev on top.
+
+name: decksmith-${DECKSMITH_MODE:-prod}
+
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-admin123}
+      POSTGRES_DB: ${POSTGRES_DB:-decksmith}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Schema scripts run once, when the volume is first created.
+      - ${DECKSMITH_DB_DIR:-../decksmith-db}/db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build:
+      context: .
+    image: decksmith-backend:${DECKSMITH_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-admin}:${POSTGRES_PASSWORD:-admin123}@db:5432/${POSTGRES_DB:-decksmith}
+      DECKSMITH_SECRET_KEY: ${DECKSMITH_SECRET_KEY:-}
+      DECKSMITH_SECURE_COOKIES: ${DECKSMITH_SECURE_COOKIES:-false}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ${DECKSMITH_FRONTEND_DIR:-../decksmith-frontend}
+      target: prod
+    image: decksmith-frontend:${DECKSMITH_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      BACKEND_URL: http://backend:8080
+    ports:
+      - "${DECKSMITH_HTTP_PORT:-8080}:80"
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:

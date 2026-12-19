@@ -1,16 +1,18 @@
 import os
 
 import psycopg
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 from flask_cors import CORS
 from waitress import serve
 
+from .auth import configure_sessions, login_required, register_auth_routes, verify_google_token
 from .bracket import calculate_bracket
 from .game_changers import game_changers
 from .spellbook import DeckEntry, SpellbookError, find_my_combos
 
 from .db import Database
 from .decks import DeckNotFound, DeckStore, ValidationError
+from .users import UserStore
 from .scryfall import (
     CardNotFound,
     InvalidSearch,
@@ -86,12 +88,16 @@ def parse_deck_request(body) -> tuple[list[DeckEntry], list[DeckEntry]]:
 
 class Decksmith:
 
-    def __init__(self, store: DeckStore | None = None):
+    def __init__(self, store: DeckStore | None = None, users: UserStore | None = None,
+                 google_verifier=verify_google_token):
         self.store = store or DeckStore(Database())
+        self.users = users or UserStore(self.store.db)
         self.app = Flask(__name__)
+        configure_sessions(self.app)
         origins = "*" if CORS_ORIGINS.strip() == "*" else [o.strip() for o in CORS_ORIGINS.split(",") if o.strip()]
         CORS(self.app, resources={r"/api/*": {"origins": origins}})
         self.register_routes()
+        register_auth_routes(self.app, self.users, google_verifier)
 
     def register_routes(self):
         print("Registering Routes...")
@@ -209,41 +215,50 @@ class Decksmith:
             return error(503, "database_unavailable", "could not reach the deck database")
 
         @self.app.get("/api/decks")
+        @login_required
         def list_decks():
-            return jsonify(store.list_decks())
+            return jsonify(store.list_decks(g.user_id, request.args.get("format") or None))
 
         @self.app.post("/api/decks")
+        @login_required
         def create_deck():
-            return jsonify(store.create_deck(body())), 201
+            return jsonify(store.create_deck(g.user_id, body())), 201
 
         @self.app.get("/api/decks/<int:deck_id>")
+        @login_required
         def get_deck(deck_id):
-            return jsonify(store.get_deck(deck_id))
+            return jsonify(store.get_deck(g.user_id, deck_id))
 
         @self.app.patch("/api/decks/<int:deck_id>")
+        @login_required
         def update_deck(deck_id):
-            return jsonify(store.update_deck(deck_id, body()))
+            return jsonify(store.update_deck(g.user_id, deck_id, body()))
 
         @self.app.delete("/api/decks/<int:deck_id>")
+        @login_required
         def delete_deck(deck_id):
-            store.delete_deck(deck_id)
+            store.delete_deck(g.user_id, deck_id)
             return "", 204
 
         @self.app.get("/api/decks/<int:deck_id>/cards")
+        @login_required
         def list_cards(deck_id):
-            return jsonify(store.list_cards(deck_id))
+            return jsonify(store.list_cards(g.user_id, deck_id))
 
         @self.app.put("/api/decks/<int:deck_id>/cards")
+        @login_required
         def replace_cards(deck_id):
-            return jsonify(store.replace_cards(deck_id, body()))
+            return jsonify(store.replace_cards(g.user_id, deck_id, body()))
 
         @self.app.put("/api/decks/<int:deck_id>/cards/<scryfall_id>")
+        @login_required
         def set_card(deck_id, scryfall_id):
-            return jsonify(store.set_card(deck_id, scryfall_id, body()))
+            return jsonify(store.set_card(g.user_id, deck_id, scryfall_id, body()))
 
         @self.app.delete("/api/decks/<int:deck_id>/cards/<scryfall_id>")
+        @login_required
         def remove_card(deck_id, scryfall_id):
-            store.remove_card(deck_id, scryfall_id, request.args.get("board"))
+            store.remove_card(g.user_id, deck_id, scryfall_id, request.args.get("board"))
             return "", 204
 
     def run_dev(self):
