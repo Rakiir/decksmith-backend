@@ -1,0 +1,37 @@
+# Dev overrides: hot reload for backend (Flask debug) and frontend (Vite), source mounted from
+# your checkouts, and the database and backend ports published on localhost only (the Flask
+# debugger must never be reachable from your network).
+
+services:
+  db:
+    restart: "no"
+    ports:
+      - "127.0.0.1:${DECKSMITH_DB_PORT:-5432}:5432"
+
+  backend:
+    image: decksmith-backend:dev
+    restart: "no"
+    command: ["decksmith-backend", "--env", "dev"]
+    environment:
+      # The mounted source wins over the copy installed in the image.
+      PYTHONPATH: /app/src
+      DECKSMITH_SECRET_KEY: ${DECKSMITH_SECRET_KEY:-dev-only-not-secret}
+    volumes:
+      - ./src:/app/src:ro
+    ports:
+      - "127.0.0.1:${DECKSMITH_API_PORT:-8080}:8080"
+
+  frontend:
+    build:
+      target: dev
+    image: decksmith-frontend:dev
+    restart: "no"
+    environment:
+      VITE_DEV_PROXY_TARGET: http://backend:8080
+      VITE_USE_POLLING: ${VITE_USE_POLLING:-false}
+    volumes:
+      - ${DECKSMITH_FRONTEND_DIR:-../decksmith-frontend}/src:/app/src:ro
+      - ${DECKSMITH_FRONTEND_DIR:-../decksmith-frontend}/index.html:/app/index.html:ro
+      - ${DECKSMITH_FRONTEND_DIR:-../decksmith-frontend}/vite.config.js:/app/vite.config.js:ro
+    ports: !override
+      - "127.0.0.1:${DECKSMITH_DEV_PORT:-5173}:5173"

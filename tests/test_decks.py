@@ -92,7 +92,10 @@ def client():
         conn.execute("TRUNCATE users, decks, cards, deck_tags, card_tags RESTART IDENTITY CASCADE")
     app = Decksmith(DeckStore(db)).app
     app.testing = True
-    yield app.test_client()
+    client = app.test_client()
+    res = client.post("/api/auth/register", json={"email": "alice@example.com", "password": "correct horse"})
+    assert res.status_code == 201, res.json
+    yield client
     db.close()
 
 
@@ -236,3 +239,36 @@ def test_tags_per_deck(client):
     assert client.get(card_url).json[0]["tags"] == []
     assert client.delete(f"{tags_url}/{burn_id}").status_code == 404
     assert client.post(tags_url, json={"name": " "}).status_code == 400
+
+
+@needs_db
+def test_decks_need_login_and_are_per_user(client):
+    deck = new_deck(client)
+    commander = new_deck(client, title="EDH", format="commander")
+    assert [d["id"] for d in client.get("/api/decks?format=pauper").json] == [deck["id"]]
+    assert [d["id"] for d in client.get("/api/decks?format=commander").json] == [commander["id"]]
+    assert client.get("/api/decks?format=modern").status_code == 400
+
+    client.post("/api/auth/logout")
+    assert client.get("/api/decks").status_code == 401
+    assert client.post("/api/decks", json={"title": "x", "format": "pauper"}).status_code == 401
+
+    client.post("/api/auth/register", json={"email": "bob@example.com", "password": "hunter2hunter2"})
+    assert client.get("/api/decks").json == []
+    assert client.get(f"/api/decks/{deck['id']}").status_code == 404
+    assert client.delete(f"/api/decks/{deck['id']}").status_code == 404
+
+
+@needs_db
+def test_tags_need_login_and_owner(client):
+    deck = new_deck(client, cards=[{"scryfall_id": BOLT}])
+    tags_url = f"/api/decks/{deck['id']}/tags"
+    assert client.post(tags_url, json={"name": "Removal"}).status_code == 201
+
+    client.post("/api/auth/logout")
+    assert client.get(tags_url).status_code == 401
+    assert client.post(f"/api/decks/{deck['id']}/autotag").status_code == 401
+
+    client.post("/api/auth/register", json={"email": "bob@example.com", "password": "hunter2hunter2"})
+    assert client.get(tags_url).status_code == 404
+    assert client.post(f"/api/decks/{deck['id']}/cards/{BOLT}/tags", json={"name": "Mine"}).status_code == 404

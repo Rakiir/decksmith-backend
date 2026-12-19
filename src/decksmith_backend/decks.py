@@ -1,6 +1,5 @@
 """Deck and deck card storage backed by the Postgres schema in Rakiir/decksmith-db."""
 
-import os
 import uuid
 from datetime import datetime
 
@@ -9,15 +8,6 @@ from .db import Database
 DECK_FORMATS = ("commander", "pauper")
 CARD_BOARDS = ("commander", "main", "sideboard", "considering")
 DECK_TEXT_FIELDS = ("title", "description", "primer")
-
-DEFAULT_USER = {
-    "username": os.environ.get("DECKSMITH_DEFAULT_USER", "default"),
-    "name": "Default User",
-    "email": "default@decksmith.local",
-    # Not a valid hash, so nobody can log in as this user once auth exists.
-    "password_hash": "!",
-}
-
 
 class DeckNotFound(Exception):
     pass
@@ -182,30 +172,12 @@ TAG_COLUMNS = "t.id, t.name"
 class DeckStore:
     def __init__(self, db: Database):
         self.db = db
-        self._user_id: int | None = None
-
-    # Users ------------------------------------------------------------------
-
-    def default_user_id(self) -> int:
-        """Return the id of the single default user, creating the row if needed."""
-        if self._user_id is None:
-            with self.db.connection() as conn:
-                row = conn.execute(
-                    """
-                    INSERT INTO users (name, username, email, password_hash)
-                    VALUES (%(name)s, %(username)s, %(email)s, %(password_hash)s)
-                    ON CONFLICT (username) DO UPDATE SET username = EXCLUDED.username
-                    RETURNING id
-                    """,
-                    DEFAULT_USER,
-                ).fetchone()
-            self._user_id = row["id"]
-        return self._user_id
 
     # Decks ------------------------------------------------------------------
 
-    def list_decks(self) -> list[dict]:
-        user_id = self.default_user_id()
+    def list_decks(self, user_id: int, deck_format: str | None = None) -> list[dict]:
+        if deck_format is not None:
+            _format(deck_format)
         with self.db.connection() as conn:
             rows = conn.execute(
                 f"""
@@ -214,25 +186,23 @@ class DeckStore:
                            AS card_count
                 FROM decks d
                 LEFT JOIN cards c ON c.deck_id = d.id
-                WHERE d.user_id = %s
+                WHERE d.user_id = %s AND (%s::deck_format IS NULL OR d.format = %s::deck_format)
                 GROUP BY d.id
                 ORDER BY d.updated_at DESC, d.id DESC
                 """,
-                (user_id,),
+                (user_id, deck_format, deck_format),
             ).fetchall()
         return [_row(r) for r in rows]
 
-    def get_deck(self, deck_id: int) -> dict:
-        user_id = self.default_user_id()
+    def get_deck(self, user_id: int, deck_id: int) -> dict:
         with self.db.connection() as conn:
             deck = self._fetch_deck(conn, user_id, deck_id)
             deck["cards"] = self._fetch_cards(conn, deck_id)
             deck["tags"] = self._fetch_tags(conn, deck_id)
         return deck
 
-    def create_deck(self, data) -> dict:
+    def create_deck(self, user_id: int, data) -> dict:
         parsed = parse_new_deck(data)
-        user_id = self.default_user_id()
         with self.db.connection() as conn:
             row = conn.execute(
                 """
@@ -243,11 +213,10 @@ class DeckStore:
                 {"user_id": user_id, **parsed["deck"]},
             ).fetchone()
             self._insert_cards(conn, row["id"], parsed["cards"])
-        return self.get_deck(row["id"])
+        return self.get_deck(user_id, row["id"])
 
-    def update_deck(self, deck_id: int, data) -> dict:
+    def update_deck(self, user_id: int, deck_id: int, data) -> dict:
         changes = parse_deck_update(data)
-        user_id = self.default_user_id()
         with self.db.connection() as conn:
             current = self._fetch_deck(conn, user_id, deck_id, lock=True)
             if changes:
@@ -266,10 +235,9 @@ class DeckStore:
                     f"UPDATE decks SET {assignments} WHERE id = %(id)s",
                     {**changes, "id": deck_id},
                 )
-        return self.get_deck(deck_id)
+        return self.get_deck(user_id, deck_id)
 
-    def delete_deck(self, deck_id: int) -> None:
-        user_id = self.default_user_id()
+    def delete_deck(self, user_id: int, deck_id: int) -> None:
         with self.db.connection() as conn:
             deleted = conn.execute(
                 "DELETE FROM decks WHERE id = %s AND user_id = %s RETURNING id",
@@ -280,16 +248,14 @@ class DeckStore:
 
     # Cards ------------------------------------------------------------------
 
-    def list_cards(self, deck_id: int) -> list[dict]:
-        user_id = self.default_user_id()
+    def list_cards(self, user_id: int, deck_id: int) -> list[dict]:
         with self.db.connection() as conn:
             self._fetch_deck(conn, user_id, deck_id)
             return self._fetch_cards(conn, deck_id)
 
-    def replace_cards(self, deck_id: int, data) -> dict:
+    def replace_cards(self, user_id: int, deck_id: int, data) -> dict:
         """Replace the whole card list of a deck, e.g. when the deck editor saves."""
         cards = parse_cards(data.get("cards") if isinstance(data, dict) else data)
-        user_id = self.default_user_id()
         with self.db.connection() as conn:
             deck = self._fetch_deck(conn, user_id, deck_id, lock=True)
             _check_boards_fit_format(deck["format"], cards)
@@ -297,14 +263,13 @@ class DeckStore:
             self._insert_cards(conn, deck_id, cards)
             self._prune_card_tags(conn, deck_id)
             self._touch(conn, deck_id)
-        return self.get_deck(deck_id)
+        return self.get_deck(user_id, deck_id)
 
-    def set_card(self, deck_id: int, scryfall_id, data) -> dict:
+    def set_card(self, user_id: int, deck_id: int, scryfall_id, data) -> dict:
         """Set the quantity of one card in one board, adding the card if it is not there yet."""
         if not isinstance(data, dict):
             raise ValidationError("request body must be a JSON object")
         card = parse_card({**data, "scryfall_id": scryfall_id})
-        user_id = self.default_user_id()
         with self.db.connection() as conn:
             deck = self._fetch_deck(conn, user_id, deck_id, lock=True)
             _check_boards_fit_format(deck["format"], [card])
@@ -321,10 +286,9 @@ class DeckStore:
             tags = self._card_tag_names(conn, deck_id).get(card["scryfall_id"], [])
         return {**_row(row), "tags": tags}
 
-    def remove_card(self, deck_id: int, scryfall_id, board=None) -> None:
+    def remove_card(self, user_id: int, deck_id: int, scryfall_id, board=None) -> None:
         """Remove a card from one board, or from every board when board is None."""
         sid = _scryfall_id(scryfall_id)
-        user_id = self.default_user_id()
         with self.db.connection() as conn:
             self._fetch_deck(conn, user_id, deck_id, lock=True)
             if board is None:
@@ -347,16 +311,14 @@ class DeckStore:
     # applies to it in every board. Tags on cards that leave the deck are dropped, but the
     # tag itself stays in the deck's list until it is deleted.
 
-    def list_tags(self, deck_id: int) -> list[dict]:
-        user_id = self.default_user_id()
+    def list_tags(self, user_id: int, deck_id: int) -> list[dict]:
         with self.db.connection() as conn:
             self._fetch_deck(conn, user_id, deck_id)
             return self._fetch_tags(conn, deck_id)
 
-    def create_tag(self, deck_id: int, data) -> tuple[dict, bool]:
+    def create_tag(self, user_id: int, deck_id: int, data) -> tuple[dict, bool]:
         """Create a tag, or return the existing one with the same name. Returns (tag, created)."""
         name = parse_tag_name(data)
-        user_id = self.default_user_id()
         with self.db.connection() as conn:
             self._fetch_deck(conn, user_id, deck_id, lock=True)
             tag, created = self._get_or_create_tag(conn, deck_id, name)
@@ -364,10 +326,9 @@ class DeckStore:
                 self._touch(conn, deck_id)
         return tag, created
 
-    def rename_tag(self, deck_id: int, tag_id, data) -> dict:
+    def rename_tag(self, user_id: int, deck_id: int, tag_id, data) -> dict:
         name = parse_tag_name(data)
         tid = _tag_id(tag_id)
-        user_id = self.default_user_id()
         with self.db.connection() as conn:
             self._fetch_deck(conn, user_id, deck_id, lock=True)
             self._fetch_tag(conn, deck_id, tid)
@@ -381,20 +342,18 @@ class DeckStore:
             self._touch(conn, deck_id)
             return self._fetch_tag(conn, deck_id, tid)
 
-    def delete_tag(self, deck_id: int, tag_id) -> None:
+    def delete_tag(self, user_id: int, deck_id: int, tag_id) -> None:
         tid = _tag_id(tag_id)
-        user_id = self.default_user_id()
         with self.db.connection() as conn:
             self._fetch_deck(conn, user_id, deck_id, lock=True)
             self._fetch_tag(conn, deck_id, tid)
             conn.execute("DELETE FROM deck_tags WHERE id = %s", (tid,))
             self._touch(conn, deck_id)
 
-    def tag_card(self, deck_id: int, scryfall_id, tag_id=None, data=None) -> dict:
+    def tag_card(self, user_id: int, deck_id: int, scryfall_id, tag_id=None, data=None) -> dict:
         """Put a tag on a card. Pass tag_id for an existing tag, or {"name": ...} in data to
         use the deck's tag of that name, creating it if needed. Returns the deck."""
         sid = _scryfall_id(scryfall_id)
-        user_id = self.default_user_id()
         with self.db.connection() as conn:
             self._fetch_deck(conn, user_id, deck_id, lock=True)
             self._require_card(conn, deck_id, sid)
@@ -407,12 +366,11 @@ class DeckStore:
                 (tag["id"], sid),
             )
             self._touch(conn, deck_id)
-        return self.get_deck(deck_id)
+        return self.get_deck(user_id, deck_id)
 
-    def untag_card(self, deck_id: int, scryfall_id, tag_id) -> dict:
+    def untag_card(self, user_id: int, deck_id: int, scryfall_id, tag_id) -> dict:
         sid = _scryfall_id(scryfall_id)
         tid = _tag_id(tag_id)
-        user_id = self.default_user_id()
         with self.db.connection() as conn:
             self._fetch_deck(conn, user_id, deck_id, lock=True)
             self._fetch_tag(conn, deck_id, tid)
@@ -422,9 +380,9 @@ class DeckStore:
             if cur.rowcount == 0:
                 raise DeckNotFound(f"card {sid} does not have tag {tid}")
             self._touch(conn, deck_id)
-        return self.get_deck(deck_id)
+        return self.get_deck(user_id, deck_id)
 
-    def autotag(self, deck_id: int, data=None, suggest=None) -> dict:
+    def autotag(self, user_id: int, deck_id: int, data=None, suggest=None) -> dict:
         """Tag the deck's cards from Scryfall's Tagger tags (Ramp, Card draw, Protection,
         Removal). Pass {"scryfall_ids": [...]} to tag only those cards. Only adds tags; tags
         someone removed by hand come back only when auto-tag runs on that card again.
@@ -437,7 +395,6 @@ class DeckStore:
             if not isinstance(data["scryfall_ids"], list):
                 raise ValidationError("'scryfall_ids' must be a list")
             only = {_scryfall_id(s) for s in data["scryfall_ids"]}
-        user_id = self.default_user_id()
         with self.db.connection() as conn:
             self._fetch_deck(conn, user_id, deck_id)
             in_deck = {
@@ -470,7 +427,7 @@ class DeckStore:
                     added[tag["name"]] = max(cur.rowcount, 0)
             if any(added.values()):
                 self._touch(conn, deck_id)
-        return {"deck": self.get_deck(deck_id), "added": added}
+        return {"deck": self.get_deck(user_id, deck_id), "added": added}
 
     # Helpers ----------------------------------------------------------------
 
