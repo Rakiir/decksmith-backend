@@ -1,4 +1,7 @@
 import argparse
+import os
+import sys
+
 from .decksmith import Decksmith
 
 def main() -> None:
@@ -7,6 +10,10 @@ def main() -> None:
     )
     parser.add_argument("--env", choices=["dev", "prod"], default="dev", help="Run in dev or prod environment?")
     args = parser.parse_args()
+
+    if args.env == "prod" and not os.environ.get("DECKSMITH_SECRET_KEY"):
+        sys.exit("DECKSMITH_SECRET_KEY must be set in prod (it signs login cookies). "
+                 "Generate one with: python -c 'import secrets; print(secrets.token_hex(32))'")
 
     service = Decksmith()
 
