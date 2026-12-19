@@ -2,7 +2,8 @@
 import pytest
 from scrython.base import ScryfallError, ScrythonRequestHandler
 
-from decksmith_backend.decksmith import Decksmith
+from decksmith_backend import decksmith as decksmith_module
+from decksmith_backend.decksmith import Decksmith, DeckRequestError, parse_deck_request
 
 BOLT = {
     "object": "card", "id": "e3285e6b-3e79-4d7c-bf96-d920f973b80c", "oracle_id": "4457ed35",
@@ -103,3 +104,32 @@ def test_search_bad_query_and_missing_q(stub, client):
     stub["/cards/search"] = BAD_QUERY
     assert client.get("/api/search?q=:::").status_code == 400
     assert client.get("/api/search").status_code == 400
+
+
+def test_parse_deck_request_accepts_names_objects_and_ids(monkeypatch):
+    monkeypatch.setattr(decksmith_module, "get_card_names_by_ids", lambda ids: {"abc": "Sol Ring"})
+    commanders, main = parse_deck_request({
+        "commanders": ["Atraxa, Praetors' Voice"],
+        "cards": [{"name": "Island", "quantity": 10}, {"scryfall_id": "abc"}],
+    })
+    assert [(c.name, c.quantity) for c in commanders] == [("Atraxa, Praetors' Voice", 1)]
+    assert [(c.name, c.quantity) for c in main] == [("Island", 10), ("Sol Ring", 1)]
+
+
+@pytest.mark.parametrize("body", [None, [], {}, {"cards": "Island"}, {"cards": [{"quantity": 0, "name": "x"}]}, {"cards": [{}]}])
+def test_parse_deck_request_rejects_bad_input(body):
+    with pytest.raises(DeckRequestError):
+        parse_deck_request(body)
+
+
+def test_bracket_route_rejects_bad_body(client):
+    response = client.post("/api/deck/bracket", json={"cards": "nope"})
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "invalid_request"
+
+
+def test_bracket_route_returns_report(client, monkeypatch):
+    monkeypatch.setattr(decksmith_module, "calculate_bracket", lambda c, m: {"bracket": 3, "bracket_name": "Clash"})
+    response = client.post("/api/deck/bracket", json={"commanders": ["X"], "cards": ["Y"]})
+    assert response.status_code == 200
+    assert response.get_json()["bracket"] == 3

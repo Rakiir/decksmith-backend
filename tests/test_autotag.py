@@ -7,7 +7,7 @@ import pytest
 from decksmith_backend import autotag
 from decksmith_backend.autotag import AUTO_TAGS, ScryfallClient, oracle_id, suggest_tags
 
-from test_decks import BOLT, SOL_RING, client, needs_db, new_deck  # noqa: F401
+from .test_decks import BOLT, SOL_RING, client, needs_db, new_deck  # noqa: F401
 
 RING_ORACLE = "6ad8011d-3471-4369-9d68-b264cc027487"
 BOLT_ORACLE = "4457ed35-7c10-48c8-9776-456485fdf070"
