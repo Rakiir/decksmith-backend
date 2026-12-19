@@ -99,6 +99,36 @@ class Decksmith:
             store.remove_card(deck_id, scryfall_id, request.args.get("board"))
             return "", 204
 
+        @self.app.get("/api/decks/<int:deck_id>/tags")
+        def list_tags(deck_id):
+            return jsonify(store.list_tags(deck_id))
+
+        @self.app.post("/api/decks/<int:deck_id>/tags")
+        def create_tag(deck_id):
+            tag, created = store.create_tag(deck_id, body())
+            return jsonify(tag), (201 if created else 200)
+
+        @self.app.patch("/api/decks/<int:deck_id>/tags/<tag_id>")
+        def rename_tag(deck_id, tag_id):
+            return jsonify(store.rename_tag(deck_id, tag_id, body()))
+
+        @self.app.delete("/api/decks/<int:deck_id>/tags/<tag_id>")
+        def delete_tag(deck_id, tag_id):
+            store.delete_tag(deck_id, tag_id)
+            return "", 204
+
+        @self.app.post("/api/decks/<int:deck_id>/cards/<scryfall_id>/tags")
+        def tag_card_by_name(deck_id, scryfall_id):
+            return jsonify(store.tag_card(deck_id, scryfall_id, data=body()))
+
+        @self.app.put("/api/decks/<int:deck_id>/cards/<scryfall_id>/tags/<tag_id>")
+        def tag_card(deck_id, scryfall_id, tag_id):
+            return jsonify(store.tag_card(deck_id, scryfall_id, tag_id=tag_id))
+
+        @self.app.delete("/api/decks/<int:deck_id>/cards/<scryfall_id>/tags/<tag_id>")
+        def untag_card(deck_id, scryfall_id, tag_id):
+            return jsonify(store.untag_card(deck_id, scryfall_id, tag_id))
+
     def run_dev(self):
         print("Starting Decksmith Backend in Dev Mode!")
         self.app.run(
