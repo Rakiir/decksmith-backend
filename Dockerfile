@@ -39,3 +39,6 @@ RUN chown -R appuser:appuser /app
 RUN chmod +774 /app
 
 USER appuser
+
+EXPOSE 8080
+CMD ["decksmith-backend", "--env", "prod"]
