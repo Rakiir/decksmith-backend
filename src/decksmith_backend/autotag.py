@@ -5,11 +5,12 @@ https://scryfall.com/docs/syntax (otag:, oracletag:, function:).
 """
 
 import json
+import os
 import time
 import urllib.error
 import urllib.request
 
-SCRYFALL_API = "https://api.scryfall.com"
+SCRYFALL_API = os.environ.get("SCRYFALL_API_URL", "https://api.scryfall.com").rstrip("/")
 
 # Deck tag name -> Scryfall search for cards with that role.
 AUTO_TAGS = {
