@@ -2,6 +2,7 @@ import psycopg
 from flask import Flask, jsonify, request
 from waitress import serve
 
+from .autotag import ScryfallError
 from .db import Database
 from .decks import DeckNotFound, DeckStore, ValidationError
 from .scryfall import autocomplete, get_card_by_name_exact, get_card_by_name_fuzzy, get_card_by_set
@@ -54,6 +55,10 @@ class Decksmith:
         @self.app.errorhandler(ValidationError)
         def bad_request(e):
             return jsonify(error=str(e)), 400
+
+        @self.app.errorhandler(ScryfallError)
+        def scryfall_unavailable(e):
+            return jsonify(error=f"auto-tagging failed: {e}"), 502
 
         @self.app.errorhandler(psycopg.OperationalError)
         @self.app.errorhandler(psycopg.errors.UndefinedTable)
@@ -128,6 +133,10 @@ class Decksmith:
         @self.app.delete("/api/decks/<int:deck_id>/cards/<scryfall_id>/tags/<tag_id>")
         def untag_card(deck_id, scryfall_id, tag_id):
             return jsonify(store.untag_card(deck_id, scryfall_id, tag_id))
+
+        @self.app.post("/api/decks/<int:deck_id>/autotag")
+        def autotag(deck_id):
+            return jsonify(store.autotag(deck_id, body()))
 
     def run_dev(self):
         print("Starting Decksmith Backend in Dev Mode!")

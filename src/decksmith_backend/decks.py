@@ -424,6 +424,54 @@ class DeckStore:
             self._touch(conn, deck_id)
         return self.get_deck(deck_id)
 
+    def autotag(self, deck_id: int, data=None, suggest=None) -> dict:
+        """Tag the deck's cards from Scryfall's Tagger tags (Ramp, Card draw, Protection,
+        Removal). Pass {"scryfall_ids": [...]} to tag only those cards. Only adds tags; tags
+        someone removed by hand come back only when auto-tag runs on that card again.
+        Returns {"deck": deck, "added": {tag name: number of cards newly tagged}}."""
+        from .autotag import suggest_tags
+
+        suggest = suggest or suggest_tags
+        only = None
+        if isinstance(data, dict) and data.get("scryfall_ids") is not None:
+            if not isinstance(data["scryfall_ids"], list):
+                raise ValidationError("'scryfall_ids' must be a list")
+            only = {_scryfall_id(s) for s in data["scryfall_ids"]}
+        user_id = self.default_user_id()
+        with self.db.connection() as conn:
+            self._fetch_deck(conn, user_id, deck_id)
+            in_deck = {
+                r["scryfall_id"]
+                for r in conn.execute("SELECT DISTINCT scryfall_id FROM cards WHERE deck_id = %s", (deck_id,))
+            }
+        targets = sorted(in_deck & only if only is not None else in_deck, key=str)
+
+        # Scryfall is called outside the transaction; cards removed meanwhile are skipped below.
+        suggestions = suggest(targets) if targets else {}
+
+        added = {}
+        with self.db.connection() as conn:
+            self._fetch_deck(conn, user_id, deck_id, lock=True)
+            present = {
+                str(r["scryfall_id"])
+                for r in conn.execute("SELECT DISTINCT scryfall_id FROM cards WHERE deck_id = %s", (deck_id,))
+            }
+            for name, sids in suggestions.items():
+                sids = [s for s in sids if str(s) in present]
+                if not sids:
+                    continue
+                tag, _ = self._get_or_create_tag(conn, deck_id, name)
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        "INSERT INTO card_tags (tag_id, scryfall_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                        [(tag["id"], _scryfall_id(s)) for s in sids],
+                    )
+                    # executemany's rowcount is the total across rows.
+                    added[tag["name"]] = max(cur.rowcount, 0)
+            if any(added.values()):
+                self._touch(conn, deck_id)
+        return {"deck": self.get_deck(deck_id), "added": added}
+
     # Helpers ----------------------------------------------------------------
 
     def _fetch_tags(self, conn, deck_id) -> list[dict]:

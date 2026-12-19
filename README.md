@@ -44,6 +44,7 @@ with status 400 (bad input), 404 (no such deck, card or tag) or 503 (database un
 | `POST`   | `/api/decks/<id>/cards/<scryfall_id>/tags` | `{name}`, tags the card, creating the tag if the deck has none by that name | Deck with `cards` and `tags` |
 | `PUT`    | `/api/decks/<id>/cards/<scryfall_id>/tags/<tag_id>` |                                              | Deck with `cards` and `tags` |
 | `DELETE` | `/api/decks/<id>/cards/<scryfall_id>/tags/<tag_id>` |                                              | Deck with `cards` and `tags` |
+| `POST`   | `/api/decks/<id>/autotag`                 | Optional `{scryfall_ids: [...]}`; without it, the whole deck | `{deck, added: {tag: cards newly tagged}}`, or `502` if Scryfall fails |
 
 - `format`: `commander` or `pauper`.
 - A card is `{scryfall_id, quantity, board}`. `quantity` defaults to 1 and must be at least 1;
@@ -55,6 +56,11 @@ with status 400 (bad input), 404 (no such deck, card or tag) or 503 (database un
 - Tags belong to one deck: a tag is `{id, name, card_count}`, names are unique per deck
   ignoring case and at most 50 characters. A tag applies to a card in every board it is in.
   When a card leaves the deck its tags are dropped, but the tag stays until it is deleted.
+- Auto-tag looks up the cards' [Scryfall Tagger](https://tagger.scryfall.com) oracle tags and
+  adds four deck tags: `Ramp` (`otag:ramp`), `Card draw` (`otag:draw`), `Protection`
+  (`otag:protects-permanent` or `otag:protects-creature`) and `Removal` (`otag:removal`). It
+  only adds tags, reusing a deck tag of the same name in any case. It makes one
+  `/cards/collection` call per 75 cards and one search per tag per 20 distinct cards.
 
 ## Tests
 
