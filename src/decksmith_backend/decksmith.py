@@ -6,10 +6,10 @@ from flask_cors import CORS
 from waitress import serve
 
 from .auth import configure_sessions, login_required, register_auth_routes, verify_google_token
+from .autotag import ScryfallError
 from .bracket import calculate_bracket
 from .game_changers import game_changers
 from .spellbook import DeckEntry, SpellbookError, find_my_combos
-
 from .db import Database
 from .decks import DeckNotFound, DeckStore, ValidationError
 from .users import UserStore
@@ -208,6 +208,10 @@ class Decksmith:
         def bad_request(e):
             return error(400, "invalid_request", str(e))
 
+        @self.app.errorhandler(ScryfallError)
+        def autotag_failed(e):
+            return error(502, "scryfall_unavailable", f"Auto-tagging failed: {e}")
+
         @self.app.errorhandler(psycopg.OperationalError)
         @self.app.errorhandler(psycopg.errors.UndefinedTable)
         def database_unavailable(e):
@@ -260,6 +264,48 @@ class Decksmith:
         def remove_card(deck_id, scryfall_id):
             store.remove_card(g.user_id, deck_id, scryfall_id, request.args.get("board"))
             return "", 204
+
+        @self.app.get("/api/decks/<int:deck_id>/tags")
+        @login_required
+        def list_tags(deck_id):
+            return jsonify(store.list_tags(g.user_id, deck_id))
+
+        @self.app.post("/api/decks/<int:deck_id>/tags")
+        @login_required
+        def create_tag(deck_id):
+            tag, created = store.create_tag(g.user_id, deck_id, body())
+            return jsonify(tag), (201 if created else 200)
+
+        @self.app.patch("/api/decks/<int:deck_id>/tags/<tag_id>")
+        @login_required
+        def rename_tag(deck_id, tag_id):
+            return jsonify(store.rename_tag(g.user_id, deck_id, tag_id, body()))
+
+        @self.app.delete("/api/decks/<int:deck_id>/tags/<tag_id>")
+        @login_required
+        def delete_tag(deck_id, tag_id):
+            store.delete_tag(g.user_id, deck_id, tag_id)
+            return "", 204
+
+        @self.app.post("/api/decks/<int:deck_id>/cards/<scryfall_id>/tags")
+        @login_required
+        def tag_card_by_name(deck_id, scryfall_id):
+            return jsonify(store.tag_card(g.user_id, deck_id, scryfall_id, data=body()))
+
+        @self.app.put("/api/decks/<int:deck_id>/cards/<scryfall_id>/tags/<tag_id>")
+        @login_required
+        def tag_card(deck_id, scryfall_id, tag_id):
+            return jsonify(store.tag_card(g.user_id, deck_id, scryfall_id, tag_id=tag_id))
+
+        @self.app.delete("/api/decks/<int:deck_id>/cards/<scryfall_id>/tags/<tag_id>")
+        @login_required
+        def untag_card(deck_id, scryfall_id, tag_id):
+            return jsonify(store.untag_card(g.user_id, deck_id, scryfall_id, tag_id))
+
+        @self.app.post("/api/decks/<int:deck_id>/autotag")
+        @login_required
+        def autotag(deck_id):
+            return jsonify(store.autotag(g.user_id, deck_id, body()))
 
     def run_dev(self):
         print(f"Starting Decksmith Backend in Dev Mode on {HOST}:{PORT}!")

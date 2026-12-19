@@ -87,6 +87,29 @@ def parse_cards(data) -> list[dict]:
     return list(merged.values())
 
 
+TAG_NAME_MAX = 50
+
+
+def parse_tag_name(data) -> str:
+    """Return a cleaned tag name from a {"name": ...} body or a bare string."""
+    value = data.get("name") if isinstance(data, dict) else data
+    if not isinstance(value, str):
+        raise ValidationError("'name' must be a string")
+    name = " ".join(value.split())
+    if not name:
+        raise ValidationError("'name' must not be empty")
+    if len(name) > TAG_NAME_MAX:
+        raise ValidationError(f"'name' must be at most {TAG_NAME_MAX} characters")
+    return name
+
+
+def _tag_id(value) -> int:
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        raise ValidationError(f"tag id must be a number, got {value!r}")
+
+
 def parse_new_deck(data) -> dict:
     if not isinstance(data, dict):
         raise ValidationError("request body must be a JSON object")
@@ -143,6 +166,9 @@ CARD_COLUMNS = "scryfall_id, quantity, board::text AS board"
 BOARD_ORDER = "array_position(ARRAY['commander','main','sideboard','considering']::card_board[], board)"
 
 
+TAG_COLUMNS = "t.id, t.name"
+
+
 class DeckStore:
     def __init__(self, db: Database):
         self.db = db
@@ -172,6 +198,7 @@ class DeckStore:
         with self.db.connection() as conn:
             deck = self._fetch_deck(conn, user_id, deck_id)
             deck["cards"] = self._fetch_cards(conn, deck_id)
+            deck["tags"] = self._fetch_tags(conn, deck_id)
         return deck
 
     def create_deck(self, user_id: int, data) -> dict:
@@ -234,6 +261,7 @@ class DeckStore:
             _check_boards_fit_format(deck["format"], cards)
             conn.execute("DELETE FROM cards WHERE deck_id = %s", (deck_id,))
             self._insert_cards(conn, deck_id, cards)
+            self._prune_card_tags(conn, deck_id)
             self._touch(conn, deck_id)
         return self.get_deck(user_id, deck_id)
 
@@ -255,7 +283,8 @@ class DeckStore:
                 {"deck_id": deck_id, **card},
             ).fetchone()
             self._touch(conn, deck_id)
-        return _row(row)
+            tags = self._card_tag_names(conn, deck_id).get(card["scryfall_id"], [])
+        return {**_row(row), "tags": tags}
 
     def remove_card(self, user_id: int, deck_id: int, scryfall_id, board=None) -> None:
         """Remove a card from one board, or from every board when board is None."""
@@ -273,9 +302,212 @@ class DeckStore:
                 )
             if cur.rowcount == 0:
                 raise DeckNotFound(f"card {sid} is not in deck {deck_id}")
+            self._prune_card_tags(conn, deck_id)
             self._touch(conn, deck_id)
 
+    # Tags -------------------------------------------------------------------
+    #
+    # Tags belong to one deck. A tag is put on a card (by scryfall_id) in that deck and
+    # applies to it in every board. Tags on cards that leave the deck are dropped, but the
+    # tag itself stays in the deck's list until it is deleted.
+
+    def list_tags(self, user_id: int, deck_id: int) -> list[dict]:
+        with self.db.connection() as conn:
+            self._fetch_deck(conn, user_id, deck_id)
+            return self._fetch_tags(conn, deck_id)
+
+    def create_tag(self, user_id: int, deck_id: int, data) -> tuple[dict, bool]:
+        """Create a tag, or return the existing one with the same name. Returns (tag, created)."""
+        name = parse_tag_name(data)
+        with self.db.connection() as conn:
+            self._fetch_deck(conn, user_id, deck_id, lock=True)
+            tag, created = self._get_or_create_tag(conn, deck_id, name)
+            if created:
+                self._touch(conn, deck_id)
+        return tag, created
+
+    def rename_tag(self, user_id: int, deck_id: int, tag_id, data) -> dict:
+        name = parse_tag_name(data)
+        tid = _tag_id(tag_id)
+        with self.db.connection() as conn:
+            self._fetch_deck(conn, user_id, deck_id, lock=True)
+            self._fetch_tag(conn, deck_id, tid)
+            clash = conn.execute(
+                "SELECT id FROM deck_tags WHERE deck_id = %s AND lower(name) = lower(%s) AND id <> %s",
+                (deck_id, name, tid),
+            ).fetchone()
+            if clash:
+                raise ValidationError(f"this deck already has a tag named '{name}'")
+            conn.execute("UPDATE deck_tags SET name = %s WHERE id = %s", (name, tid))
+            self._touch(conn, deck_id)
+            return self._fetch_tag(conn, deck_id, tid)
+
+    def delete_tag(self, user_id: int, deck_id: int, tag_id) -> None:
+        tid = _tag_id(tag_id)
+        with self.db.connection() as conn:
+            self._fetch_deck(conn, user_id, deck_id, lock=True)
+            self._fetch_tag(conn, deck_id, tid)
+            conn.execute("DELETE FROM deck_tags WHERE id = %s", (tid,))
+            self._touch(conn, deck_id)
+
+    def tag_card(self, user_id: int, deck_id: int, scryfall_id, tag_id=None, data=None) -> dict:
+        """Put a tag on a card. Pass tag_id for an existing tag, or {"name": ...} in data to
+        use the deck's tag of that name, creating it if needed. Returns the deck."""
+        sid = _scryfall_id(scryfall_id)
+        with self.db.connection() as conn:
+            self._fetch_deck(conn, user_id, deck_id, lock=True)
+            self._require_card(conn, deck_id, sid)
+            if tag_id is not None:
+                tag = self._fetch_tag(conn, deck_id, _tag_id(tag_id))
+            else:
+                tag, _ = self._get_or_create_tag(conn, deck_id, parse_tag_name(data))
+            conn.execute(
+                "INSERT INTO card_tags (tag_id, scryfall_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                (tag["id"], sid),
+            )
+            self._touch(conn, deck_id)
+        return self.get_deck(user_id, deck_id)
+
+    def untag_card(self, user_id: int, deck_id: int, scryfall_id, tag_id) -> dict:
+        sid = _scryfall_id(scryfall_id)
+        tid = _tag_id(tag_id)
+        with self.db.connection() as conn:
+            self._fetch_deck(conn, user_id, deck_id, lock=True)
+            self._fetch_tag(conn, deck_id, tid)
+            cur = conn.execute(
+                "DELETE FROM card_tags WHERE tag_id = %s AND scryfall_id = %s", (tid, sid)
+            )
+            if cur.rowcount == 0:
+                raise DeckNotFound(f"card {sid} does not have tag {tid}")
+            self._touch(conn, deck_id)
+        return self.get_deck(user_id, deck_id)
+
+    def autotag(self, user_id: int, deck_id: int, data=None, suggest=None) -> dict:
+        """Tag the deck's cards from Scryfall's Tagger tags (Ramp, Card draw, Protection,
+        Removal). Pass {"scryfall_ids": [...]} to tag only those cards. Only adds tags; tags
+        someone removed by hand come back only when auto-tag runs on that card again.
+        Returns {"deck": deck, "added": {tag name: number of cards newly tagged}}."""
+        from .autotag import suggest_tags
+
+        suggest = suggest or suggest_tags
+        only = None
+        if isinstance(data, dict) and data.get("scryfall_ids") is not None:
+            if not isinstance(data["scryfall_ids"], list):
+                raise ValidationError("'scryfall_ids' must be a list")
+            only = {_scryfall_id(s) for s in data["scryfall_ids"]}
+        with self.db.connection() as conn:
+            self._fetch_deck(conn, user_id, deck_id)
+            in_deck = {
+                r["scryfall_id"]
+                for r in conn.execute("SELECT DISTINCT scryfall_id FROM cards WHERE deck_id = %s", (deck_id,))
+            }
+        targets = sorted(in_deck & only if only is not None else in_deck, key=str)
+
+        # Scryfall is called outside the transaction; cards removed meanwhile are skipped below.
+        suggestions = suggest(targets) if targets else {}
+
+        added = {}
+        with self.db.connection() as conn:
+            self._fetch_deck(conn, user_id, deck_id, lock=True)
+            present = {
+                str(r["scryfall_id"])
+                for r in conn.execute("SELECT DISTINCT scryfall_id FROM cards WHERE deck_id = %s", (deck_id,))
+            }
+            for name, sids in suggestions.items():
+                sids = [s for s in sids if str(s) in present]
+                if not sids:
+                    continue
+                tag, _ = self._get_or_create_tag(conn, deck_id, name)
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        "INSERT INTO card_tags (tag_id, scryfall_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                        [(tag["id"], _scryfall_id(s)) for s in sids],
+                    )
+                    # executemany's rowcount is the total across rows.
+                    added[tag["name"]] = max(cur.rowcount, 0)
+            if any(added.values()):
+                self._touch(conn, deck_id)
+        return {"deck": self.get_deck(user_id, deck_id), "added": added}
+
     # Helpers ----------------------------------------------------------------
+
+    def _fetch_tags(self, conn, deck_id) -> list[dict]:
+        rows = conn.execute(
+            f"""
+            SELECT {TAG_COLUMNS}, COUNT(ct.scryfall_id)::int AS card_count
+            FROM deck_tags t
+            LEFT JOIN card_tags ct ON ct.tag_id = t.id
+            WHERE t.deck_id = %s
+            GROUP BY t.id
+            ORDER BY lower(t.name), t.id
+            """,
+            (deck_id,),
+        ).fetchall()
+        return [_row(r) for r in rows]
+
+    def _fetch_tag(self, conn, deck_id, tag_id) -> dict:
+        row = conn.execute(
+            f"""
+            SELECT {TAG_COLUMNS}, COUNT(ct.scryfall_id)::int AS card_count
+            FROM deck_tags t
+            LEFT JOIN card_tags ct ON ct.tag_id = t.id
+            WHERE t.id = %s AND t.deck_id = %s
+            GROUP BY t.id
+            """,
+            (tag_id, deck_id),
+        ).fetchone()
+        if not row:
+            raise DeckNotFound(f"tag {tag_id} not found in deck {deck_id}")
+        return _row(row)
+
+    def _get_or_create_tag(self, conn, deck_id, name) -> tuple[dict, bool]:
+        existing = conn.execute(
+            "SELECT id FROM deck_tags WHERE deck_id = %s AND lower(name) = lower(%s)",
+            (deck_id, name),
+        ).fetchone()
+        if existing:
+            return self._fetch_tag(conn, deck_id, existing["id"]), False
+        row = conn.execute(
+            "INSERT INTO deck_tags (deck_id, name) VALUES (%s, %s) RETURNING id",
+            (deck_id, name),
+        ).fetchone()
+        return self._fetch_tag(conn, deck_id, row["id"]), True
+
+    def _require_card(self, conn, deck_id, sid) -> None:
+        row = conn.execute(
+            "SELECT 1 FROM cards WHERE deck_id = %s AND scryfall_id = %s LIMIT 1", (deck_id, sid)
+        ).fetchone()
+        if not row:
+            raise DeckNotFound(f"card {sid} is not in deck {deck_id}")
+
+    def _card_tag_names(self, conn, deck_id) -> dict:
+        rows = conn.execute(
+            """
+            SELECT ct.scryfall_id, t.name
+            FROM card_tags ct JOIN deck_tags t ON t.id = ct.tag_id
+            WHERE t.deck_id = %s
+            ORDER BY lower(t.name)
+            """,
+            (deck_id,),
+        ).fetchall()
+        names: dict = {}
+        for r in rows:
+            names.setdefault(r["scryfall_id"], []).append(r["name"])
+        return names
+
+    def _prune_card_tags(self, conn, deck_id) -> None:
+        """Drop tags from cards that are no longer in the deck."""
+        conn.execute(
+            """
+            DELETE FROM card_tags ct
+            USING deck_tags t
+            WHERE ct.tag_id = t.id AND t.deck_id = %(deck_id)s
+              AND NOT EXISTS (
+                  SELECT 1 FROM cards c WHERE c.deck_id = %(deck_id)s AND c.scryfall_id = ct.scryfall_id
+              )
+            """,
+            {"deck_id": deck_id},
+        )
 
     def _fetch_deck(self, conn, user_id, deck_id, lock=False) -> dict:
         row = conn.execute(
@@ -292,7 +524,8 @@ class DeckStore:
             f"SELECT {CARD_COLUMNS} FROM cards WHERE deck_id = %s ORDER BY {BOARD_ORDER}, scryfall_id",
             (deck_id,),
         ).fetchall()
-        return [_row(r) for r in rows]
+        tags = self._card_tag_names(conn, deck_id)
+        return [{**_row(r), "tags": tags.get(r["scryfall_id"], [])} for r in rows]
 
     def _insert_cards(self, conn, deck_id, cards) -> None:
         if not cards:

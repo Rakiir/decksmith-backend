@@ -85,8 +85,9 @@ Without `GOOGLE_CLIENT_ID` the Google button is hidden and `/api/auth/google` re
 | `DECKSMITH_HOST` | `0.0.0.0` | Bind address |
 | `DECKSMITH_PORT` | `8080` | Port |
 | `DECKSMITH_CORS_ORIGINS` | `*` | Comma-separated origins allowed to call `/api/*` |
+| `SCRYFALL_API_URL` | `https://api.scryfall.com` | Scryfall API used by deck auto-tagging |
 
-The database needs decksmith-db's scripts up to `05-users-auth.sql`.
+The database needs decksmith-db's scripts up to `06-deck-tags.sql`.
 
 ## Tests
 
@@ -95,32 +96,50 @@ uv run pytest                                    # offline tests only
 TEST_DATABASE_URL=postgresql://admin:admin123@localhost:5432/decksmith_test uv run pytest
 ```
 
-The database tests empty the `users`, `decks` and `cards` tables, so point `TEST_DATABASE_URL` at a
+The database tests empty the `users`, `decks`, `cards`, `deck_tags` and `card_tags` tables, so point `TEST_DATABASE_URL` at a
 throwaway database that has the decksmith-db schema loaded.
 
 ## Deck API
 
 Every deck route needs a logged-in user (401 otherwise) and only sees that user's decks. Errors come back
 as `{"error": <code>, "details": <message>}` with status 400 (bad input), 401 (not logged in), 404 (no such
-deck or card) or 503 (database unreachable).
+deck, card or tag), 502 (auto-tag could not reach Scryfall) or 503 (database unreachable).
 
 | Method   | Path                                      | Body                                                   | Returns |
 |----------|-------------------------------------------|--------------------------------------------------------|---------|
 | `GET`    | `/api/decks?format=pauper`                |                                                        | Deck summaries with `card_count` (commander + main). `format` is optional. |
 | `POST`   | `/api/decks`                              | `{title, format, description?, primer?, cards?}`       | `201` and the deck with `cards` |
-| `GET`    | `/api/decks/<id>`                         |                                                        | Deck with `cards` |
+| `GET`    | `/api/decks/<id>`                         |                                                        | Deck with `cards` and `tags` |
 | `PATCH`  | `/api/decks/<id>`                         | Any of `title, description, primer, format`            | Deck with `cards` |
 | `DELETE` | `/api/decks/<id>`                         |                                                        | `204` |
 | `GET`    | `/api/decks/<id>/cards`                   |                                                        | Card list |
 | `PUT`    | `/api/decks/<id>/cards`                   | `{cards: [...]}` or `[...]`, replaces the whole list    | Deck with `cards` |
 | `PUT`    | `/api/decks/<id>/cards/<scryfall_id>`     | `{quantity?, board?}`, sets that card's quantity in that board | The card |
 | `DELETE` | `/api/decks/<id>/cards/<scryfall_id>`     | Optional `?board=sideboard`; without it, removes the card from every board | `204` |
+| `GET`    | `/api/decks/<id>/tags`                    |                                                        | The deck's tags |
+| `POST`   | `/api/decks/<id>/tags`                    | `{name}`                                               | `201` and the new tag, or `200` and the existing tag of that name |
+| `PATCH`  | `/api/decks/<id>/tags/<tag_id>`           | `{name}`, renames the tag                               | The tag |
+| `DELETE` | `/api/decks/<id>/tags/<tag_id>`           |                                                        | `204`, and the tag is removed from every card |
+| `POST`   | `/api/decks/<id>/cards/<scryfall_id>/tags` | `{name}`, tags the card, creating the tag if the deck has none by that name | Deck with `cards` and `tags` |
+| `PUT`    | `/api/decks/<id>/cards/<scryfall_id>/tags/<tag_id>` |                                              | Deck with `cards` and `tags` |
+| `DELETE` | `/api/decks/<id>/cards/<scryfall_id>/tags/<tag_id>` |                                              | Deck with `cards` and `tags` |
+| `POST`   | `/api/decks/<id>/autotag`                 | Optional `{scryfall_ids: [...]}`; without it, the whole deck | `{deck, added: {tag: cards newly tagged}}` |
 
 - `format`: `commander` or `pauper`.
 - A card is `{scryfall_id, quantity, board}`. `quantity` defaults to 1 and must be at least 1;
   `board` defaults to `main` and is one of `commander`, `main`, `sideboard`, `considering`.
 - The same card can be in several boards at once. The `commander` board is only allowed in
   commander decks. Repeats of a card and board in one request are added together.
+- Cards in responses also carry `tags`, a list of tag names, e.g.
+  `{scryfall_id, quantity, board, tags: ["Ramp"]}`. `tags` is ignored when sent.
+- Tags belong to one deck: a tag is `{id, name, card_count}`, names are unique per deck
+  ignoring case and at most 50 characters. A tag applies to a card in every board it is in.
+  When a card leaves the deck its tags are dropped, but the tag stays until it is deleted.
+- Auto-tag looks up the cards' [Scryfall Tagger](https://tagger.scryfall.com) oracle tags and
+  adds four deck tags: `Ramp` (`otag:ramp`), `Card draw` (`otag:draw`), `Protection`
+  (`otag:protects-permanent` or `otag:protects-creature`) and `Removal` (`otag:removal`). It
+  only adds tags, reusing a deck tag of the same name in any case. It makes one
+  `/cards/collection` call per 75 cards and one search per tag per 20 distinct cards.
 
 ## Card endpoints
 
